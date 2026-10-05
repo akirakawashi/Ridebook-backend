@@ -1,0 +1,1 @@
+"""Dependency-injection wiring package."""

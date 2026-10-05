@@ -1,0 +1,80 @@
+; The layering rules of AGENTS.md, in a form that fails the build instead of a review.
+; A broken contract means a dependency went the wrong way — turn the dependency round rather
+; than adding an exemption. The lists below are short on purpose: every line in them is a
+; decision somebody has to defend.
+
+[importlinter]
+root_package = backend
+
+; The headline rule. An endpoint reads the request, calls one use case and returns what it
+; got back; a repository, a bucket or a transport it never touches. Written as a ban rather
+; than as a layer order because `infrastructure` deliberately reaches up into a small part of
+; `application` — see the next contract.
+[importlinter:contract:api-above-infrastructure]
+name = The API layer never imports infrastructure
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    backend.api
+forbidden_modules =
+    backend.infrastructure
+
+; What implementations may know about the layer above them: an error to raise, the shared
+; vocabulary of names and phones, and the one port a config flag picks an implementation for.
+; A use case is never on that list — that direction is the whole point of the arrangement.
+[importlinter:contract:infrastructure-surface]
+name = Infrastructure reaches the application layer only through errors, types and ports
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    backend.infrastructure
+forbidden_modules =
+    backend.application
+ignore_imports =
+    backend.infrastructure.** -> backend.application.errors
+    backend.infrastructure.** -> backend.application.types.*
+    backend.infrastructure.** -> backend.application.verification.sms
+
+; Nothing below the transport knows there is one: the use cases are callable from a worker
+; or a script that has no HTTP in it at all.
+[importlinter:contract:nothing-imports-the-api]
+name = Nothing below the transport imports it
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    backend.application
+    backend.infrastructure
+    backend.config
+forbidden_modules =
+    backend.api
+
+; Settings are read by everyone and know nobody: a config module that imports a use case
+; turns "what is configured" into "what happens", which is the thing every layer below it
+; would then have to agree with.
+[importlinter:contract:config-knows-nobody]
+name = Config imports nothing of its own project
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    backend.config
+forbidden_modules =
+    backend.api
+    backend.application
+    backend.infrastructure
+
+; The composition root knows every module by design — that is what makes it the one place
+; where the wiring lives. What must hold is the other direction: nothing wires itself.
+[importlinter:contract:composition-root]
+name = Only the entrypoint imports the composition root
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    backend.api.routers
+    backend.api.dependencies
+    backend.api.schemas
+    backend.api.middleware
+    backend.application
+    backend.infrastructure
+    backend.config
+forbidden_modules =
+    backend.di

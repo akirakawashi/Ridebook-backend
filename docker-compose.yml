@@ -1,0 +1,125 @@
+services:
+
+  postgres:
+    image: postgres:18.1-trixie
+    container_name: ridebook_postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    env_file:
+      - ${BACKEND_ENV_FILE:-.env}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DATABASE}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DATABASE"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    networks:
+      - ridebook_network
+
+  redis:
+    image: redis:8.4.0
+    container_name: ridebook_redis
+    restart: unless-stopped
+    command: /bin/sh -c 'if [ -n "$$REDIS_PASSWORD" ]; then redis-server --requirepass "$$REDIS_PASSWORD"; else redis-server; fi'
+    env_file:
+      - ${BACKEND_ENV_FILE:-.env}
+    ports:
+      # Loopback only: the API is the sole client, and whoever reads this store can take over
+      # any phone number that is being confirmed right now.
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ${REDIS_PASSWORD:+-a $$REDIS_PASSWORD} ping | grep -q PONG"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    networks:
+      - ridebook_network
+
+  minio:
+    image: pgsty/minio:RELEASE.2026-06-18T00-00-00Z
+    container_name: ridebook_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    env_file:
+      - ${BACKEND_ENV_FILE:-.env}
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY}
+    ports:
+      # Bound to loopback on purpose: the API is the only client, and uploaded files are
+      # served through it, so the storage API and console are never exposed publicly.
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - ridebook_network
+
+  migrate:
+    build: .
+    image: ${BACKEND_IMAGE:-ridebook-backend:local}
+    restart: "no"
+    command: ["uvx", "pdm", "migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ${BACKEND_ENV_FILE:-.env}
+    environment:
+      POSTGRES_HOST: postgres
+    networks:
+      - ridebook_network
+
+  backend:
+    build: .
+    image: ${BACKEND_IMAGE:-ridebook-backend:local}
+    container_name: ridebook_backend
+    restart: unless-stopped
+    command: ["uvx", "pdm", "api"]
+    ports:
+      - "0.0.0.0:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ${BACKEND_ENV_FILE:-.env}
+    environment:
+      POSTGRES_HOST: postgres
+      REDIS_HOST: redis
+      S3_ENDPOINT: minio:9000
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - ridebook_network
+
+volumes:
+  pg_data:
+  redis_data:
+  minio_data:
+
+networks:
+  ridebook_network:
+    name: ridebook_network
+    driver: bridge

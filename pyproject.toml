@@ -1,0 +1,104 @@
+[project]
+name = "Ridebook-backend"
+version = "0.1.0"
+description = "Ridebook — trip booking service MVP (backend)"
+authors = [
+    {name = "vadim",email = "vingvadim@gmail.com"},
+]
+dependencies = ["fastapi>=0.139.2", "uvicorn>=0.51.0", "uvloop>=0.22.1", "httptools>=0.8.0", "sqlalchemy>=2.0.51", "sqlmodel>=0.0.39", "asyncpg>=0.31.0", "alembic>=1.18.5", "dishka>=1.10.1", "pydantic[email]>=2.13.4", "pydantic-settings>=2.14.2", "loguru>=0.7.3", "minio>=7.2.20", "python-multipart>=0.0.20", "redis[hiredis]>=7.1.0", "httpx>=0.28.1"]
+requires-python = "==3.14.*"
+readme = "README.md"
+license = {text = "MIT"}
+
+
+[tool.pdm]
+distribution = false
+
+[tool.pdm.dev-dependencies]
+# Installed by `pdm install`, excluded by `pdm install --prod` (keeps the runtime image slim).
+dev = [
+    "ruff>=0.16.0",
+    "pyrefly>=1.1.1",
+    "import-linter>=2.0",
+]
+test = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "pytest-xdist>=3.8.0",
+    "testcontainers[postgres,minio,redis]",
+    "polyfactory>=3.3.0",
+]
+
+[tool.pdm.scripts]
+migrate = {shell = "python -m scripts.wait_for_postgres && alembic upgrade head"}
+api = {shell = "bash scripts/serve.sh"}
+serve = {shell = "pdm migrate && pdm api"}
+dev = {shell = "docker compose up -d --wait postgres redis minio && pdm serve"}
+test = {cmd = "pytest -n auto --maxprocesses=2"}
+openapi-check = {shell = "python -c \"from backend.api.app import app; app.openapi(); print('openapi ok')\""}
+check.composite = ["ruff check", "ruff format --check", "pyrefly check --min-severity warn", "lint-imports", "openapi-check"]
+
+[tool.ruff]
+line-length = 110
+indent-width = 4
+extend-exclude = ["migrations/versions/*.py"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "CPY001",  # no per-file copyright headers
+    "COM812",  # trailing commas handled by formatter
+    "FBT",     # boolean-typed arguments (FastAPI/flags use them)
+    "INP001",  # implicit namespace package
+    "RSE102",  # unnecessary parentheses on raised exception
+    "TRY003",  # long messages inside exceptions
+    "FIX002",  # allow TODOs
+    "TD003",   # no issue link required near TODO
+    "RUF001",  # ambiguous unicode (cyrillic)
+    "RUF002",  # ambiguous unicode (cyrillic)
+    "RUF003",  # ambiguous unicode (cyrillic)
+    "TC001",   # runtime frameworks inspect annotations; keep imports explicit
+    "TC002",
+    "TC003",
+    "S105",    # constants that look like tokens
+    "PLR0913", # DI/route signatures inject many services
+    "D203",    # incompatible with D211
+    "D213",    # incompatible with D212
+    "D417",    # argument docs noisy for DI-heavy handlers
+    "S104",    # container entrypoint binds all interfaces
+    "UP037",   # SQLModel relationships need quoted forward refs
+]
+
+[tool.ruff.lint.per-file-ignores]
+"migrations/*.py" = ["ALL"]
+"tests/**/*.py" = [
+    "S101",    # asserts are the point of tests
+    "PLR2004", # literal expected values are clearer inline
+    "D",       # test names document intent; no docstrings needed
+    "ANN",     # fixture-heavy signatures; types come from conftest aliases
+    "PLC0415", # lazy imports in fixtures run after env is configured
+    "SLF001",  # tests may reach into internals
+    "S106",    # throwaway container credentials
+]
+
+[tool.alembic]
+script_location = "%(here)s/migrations"
+file_template = "%%(year)d_%%(month).2d_%%(day).2d_%%(hour).2d%%(minute).2d-%%(rev)s_%%(slug)s"
+prepend_sys_path = ["."]
+revision_environment = true
+
+[tool.pyrefly]
+project-includes = [
+    "**/*.py*",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-config --strict-markers"
+# A warning nobody reads is a warning that is not there: a deprecated testcontainers import
+# sat in the log for a whole release. Now any warning fails the run, so a dependency moving on
+# is found at once rather than when the module is finally removed.
+filterwarnings = ["error"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
