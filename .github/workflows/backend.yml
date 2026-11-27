@@ -1,0 +1,227 @@
+name: Backend
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-and-test:
+    name: Check and test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Cache dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/pdm
+            ~/.cache/uv
+          key: backend-${{ runner.os }}-python-3.14-${{ hashFiles('pdm.lock') }}
+          restore-keys: |
+            backend-${{ runner.os }}-python-3.14-
+
+      - name: Install PDM and dependencies
+        env:
+          PDM_CHECK_UPDATE: "false"
+          PDM_USE_UV: "true"
+        run: |
+          python -m pip install "pdm==2.26.3" "uv==0.11.18"
+          pdm install --frozen
+
+      - name: Run checks
+        run: pdm check
+
+      - name: Pre-pull test services
+        run: |
+          docker pull postgres:18.1-trixie
+          docker pull redis:8.4.0
+          docker pull pgsty/minio:RELEASE.2026-06-18T00-00-00Z
+
+      - name: Run tests
+        run: pdm test
+
+  build-and-push:
+    name: Build and push
+    runs-on: ubuntu-latest
+    needs: check-and-test
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Normalize owner
+        run: echo "OWNER_LOWER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ env.OWNER_LOWER }}/ridebook-backend:latest
+            ghcr.io/${{ env.OWNER_LOWER }}/ridebook-backend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy
+    runs-on:
+      - self-hosted
+      - linux
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 15
+    env:
+      BACKEND_CONTAINER: ridebook_backend
+      BACKEND_ENV_FILE: /opt/.env
+      HOST_PORT: "8000"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Normalize owner
+        run: echo "OWNER_LOWER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Check runtime environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -r "$BACKEND_ENV_FILE" ]; then
+            echo "::error::$BACKEND_ENV_FILE does not exist or is not readable by the runner"
+            exit 1
+          fi
+
+          for key in POSTGRES_DATABASE POSTGRES_USER POSTGRES_PASSWORD DISPATCHER_PASSWORD \
+            VERIFICATION_SECRET; do
+            if ! grep --quiet "^${key}=." "$BACKEND_ENV_FILE"; then
+              echo "::error::$BACKEND_ENV_FILE does not contain a non-empty ${key}"
+              exit 1
+            fi
+          done
+
+          # Both of these read `change-me` in .env.example, the only sample the repository
+          # offers and so the likeliest ancestor of the file on this host. Non-empty says
+          # nothing about a secret; not being the one printed in the repository does.
+          for key in DISPATCHER_PASSWORD VERIFICATION_SECRET; do
+            if grep --quiet "^${key}=change-me[[:space:]]*$" "$BACKEND_ENV_FILE"; then
+              echo "::error::${key} is still the placeholder from .env.example"
+              exit 1
+            fi
+          done
+
+          # Two switches that are harmless on a developer's machine and are not harmless here:
+          # CORS relaxed with credentials, and the code echoed back to whoever asked for it.
+          if grep --quiet --extended-regexp --ignore-case \
+            "^(API_DEV_MODE|SMS_ECHO_CODE)=(1|true|yes|on)[[:space:]]*$" "$BACKEND_ENV_FILE"; then
+            echo "::error::API_DEV_MODE and SMS_ECHO_CODE must be off on a host that is reachable"
+            exit 1
+          fi
+
+          # The transport is deliberately not gated to `provider`: this deployment runs on
+          # `console` until there is a provider account. What the gate does refuse is a mode
+          # nobody wrote down — the default is `console`, so an omitted key would pick the
+          # most expensive answer silently — and it says on every deploy what that mode costs.
+          sms_mode="$(grep --max-count=1 "^API_SMS_MODE=" "$BACKEND_ENV_FILE" \
+            | cut -d= -f2- | tr -d '[:space:]' || true)"
+          case "$sms_mode" in
+            provider | disabled) ;;
+            console)
+              echo "::warning::API_SMS_MODE=console: POST /verification/codes answers with the" \
+                "code for any number it is given, so anyone who can reach this host can sign" \
+                "in as anyone. Deliberate until a provider account exists."
+              ;;
+            *)
+              echo "::error::$BACKEND_ENV_FILE must set API_SMS_MODE to console, provider or disabled"
+              exit 1
+              ;;
+          esac
+
+          echo "BACKEND_IMAGE=ghcr.io/${OWNER_LOWER}/ridebook-backend:${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+      - name: Pull image
+        run: docker pull "$BACKEND_IMAGE"
+
+      - name: Deploy with Docker Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rollback() {
+            docker compose --env-file "$BACKEND_ENV_FILE" \
+              rm --stop --force backend >/dev/null 2>&1 || true
+            if [ -n "$PREVIOUS_IMAGE" ]; then
+              echo "Restoring previous image: $PREVIOUS_IMAGE"
+              BACKEND_IMAGE="$PREVIOUS_IMAGE" \
+                docker compose --env-file "$BACKEND_ENV_FILE" \
+                  up -d --no-build --no-deps --force-recreate backend
+            fi
+          }
+
+          # MinIO and Redis come up here together with the database: the backend below starts
+          # with --no-deps, which ignores depends_on — a service not named explicitly never
+          # appears on the host at all. Without MinIO uploads fail, and without Redis the
+          # backend does not start: phone confirmation codes live in it.
+          docker compose --env-file "$BACKEND_ENV_FILE" \
+            up -d --no-build --wait postgres redis minio
+          docker compose --env-file "$BACKEND_ENV_FILE" \
+            run --rm --no-deps migrate
+
+          PREVIOUS_IMAGE="$(docker inspect \
+            --format '{{.Config.Image}}' "$BACKEND_CONTAINER" 2>/dev/null || true)"
+
+          if ! docker compose --env-file "$BACKEND_ENV_FILE" \
+            up -d --no-build --no-deps --force-recreate backend; then
+            rollback
+            exit 1
+          fi
+
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error \
+              "http://127.0.0.1:${HOST_PORT}/health" >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+
+          docker compose --env-file "$BACKEND_ENV_FILE" logs backend
+          rollback
+          exit 1
